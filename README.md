@@ -95,9 +95,9 @@ gunicorn -w 1 -k gthread --threads 16 -b 127.0.0.1:8000 app.wsgi:app
 | `GET /api/quota` | 额度账本快照 |
 | `GET /api/archive` | 分组归档（canonical + duplicates）+ 额度 |
 | `POST /api/uploads` | 开传：`{service, build, size, sha256, chunk_size?, reporter?, note?}` → `201 {upload_id, chunk_count, next_seq:0, quota}`；额度预检失败 `413 quota_exceeded` |
-| `POST /api/uploads/{id}/chunks/{seq}` | 发送第 `seq` 段（从 0 开始，定长 `chunk_size`，末段较短）；返回最新状态；同序号同长度幂等；中途超额 `413 quota_exceeded`（带 `stage:"chunk"` 与额度快照） |
+| `POST /api/uploads/{id}/chunks/{seq}` | 发送第 `seq` 段（从 0 开始，定长 `chunk_size`，末段较短）；返回最新状态；同序号同长度幂等（接收时逐段登记 SHA-256，同长度但字节不一致返回 `409 chunk_conflict`）；中途超额 `413 quota_exceeded`（带 `stage:"chunk"` 与额度快照） |
 | `GET /api/uploads/{id}` | 会话状态：`received_bytes / received_seqs / missing_seqs / next_seq / status` |
-| `POST /api/uploads/{id}/complete` | 拼装 → 校验长度与 SHA-256 → 抢占组首份；`200 {result:"archived"|"duplicate", dump, quota}`；缺段 `409 chunks_missing`；哈希不符 `422 verify_failed`（暂存释放） |
+| `POST /api/uploads/{id}/complete` | 拼装 → 校验长度与 SHA-256 → 抢占组首份；`200 {result:"archived"|"duplicate", dump, quota, scanned_bytes}`；核验发现已收段丢失/与接收时内容不符 `409 chunks_need_reupload`（一次列齐 `reupload_seqs`，这些段已改回待补传并归还预留，好段保留）；整件摘要/长度与声明不符 `422 verify_failed`（暂存释放） |
 | `POST /api/uploads/{id}/pause` / `/resume` / `/heartbeat` | 暂停 / 继续 / 心跳 |
 | `POST /api/uploads/{id}/abort` | 主动断开，删除暂存、归还额度（幂等） |
 | `GET /api/dumps/{id}/download` | 仅 `state=archived` 的首份可下载；响应头带 `X-SHA256`；重复件 `409`，已取走 `410` |
@@ -138,24 +138,46 @@ available     = limit - used
 - **确认取走**：删除归档载荷，dump 转 `picked`，`stored` 下降；组的 `canonical_dump_id` 永久指向首份记录，
   因此取走之后同构建的新核验件仍判为**重复**（首份不可变，符合“每个构建的首份”语义）。
 
+### 5.1 核验与续传（丢段 / 坏段修复语义）
+
+每个分段在**接收时**就把其 SHA-256 与字节数记入账本（`chunks.sha256`）。完成核验时服务端顺序扫描全部暂存段并单遍拼装：
+
+- **一次列齐所有问题段**：账本缺段、暂存文件在磁盘上丢失（账本仍显示已收）、或文件内容与接收时摘要不符（含同长度被改坏），
+  都会在同一次核验里收集完毕，返回 `409 chunks_need_reupload`，平铺 `reupload_seqs`（并区分 `missing_seqs` /
+  `corrupt_seqs` / `length_mismatch_seqs`）、`scanned_bytes`（实际从文件读出的字节数）与 `released_reserved_bytes`。
+- **只把问题段改回待补传**：删除这些段的文件与账本行、按其字节数下调 `received_bytes` 并**归还对应预留额度**；
+  会话保持 `active`，**完好段原样保留并继续占额度**。随后 `GET /api/uploads/{id}` 的 `missing_seqs`/`next_seq`
+  即指向这些段，网页用**原会话只补这些段**，不会再跳过，也不重发好段。
+- **补传仍走逐段额度复核**：补段时若额度不足，照常收到 `413 quota_exceeded(stage=chunk)`，该段不落账、
+  其余进度保留，等其他会话断开或取走释放空间后再试即可。
+- **同序号幂等更严格**：同序号同长度但摘要与已收不一致的重传返回 `409 chunk_conflict`，避免静默覆盖已收字节；
+  被核验改回待补传的段（账本行已删）则可正常重新接收。
+- **整件摘要不符仍是硬失败**：若各分段都与接收时一致（无问题段），但整件长度或 SHA-256 与开传声明不符，
+  说明声明本身有误、无法靠补段修复，仍返回 `422 verify_failed`，会话转 `failed` 并回收整份暂存、释放预留。
+- **旧账本升级**：旧版 `chunks` 表没有 `sha256` 列，启动时自动 `ALTER TABLE` 补列；升级前已在途的旧段该列为
+  `NULL`，核验时只按存在性与长度校验（可等旧会话结束后再升级，不打断在途传输）；升级后新收的段一律带摘要。
+
 该模型精确支撑题目中的交错场景：慢传 A 停在半途只占已收字节；另一服务 B 的报告在 `available` 内即可先完成入档；
 若 A 继续发送导致总额超限，会在某一段被中途退回，待 B 被取走释放后 A 可重试完成（测试与演练均已复现）。
 
 ## 6. 测试与实测
 
-### 自动化测试（15 项，全部通过）
+### 自动化测试（22 项，全部通过）
 
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest tests/ -q
-# 15 passed
+# 22 passed
 ```
 
 `tests/test_archive.py` 用 Flask test client + 临时目录 + 小额度账本，覆盖：
 页面/目录/健康检查、非法标识与哈希、**开传额度退回**、完整上传→下载（字节+SHA 头）→确认取走释放→410、
 **同组交错多线程竞争（Barrier 分段级并发）首份胜出/重复/拒绝下载**、暂停/继续/幂等重传/缺段对齐、
 **断开归还暂存**、**100KB 额度下跨服务优先入档 + seq6 途中 413 + 取走 B 后 A 重试入档 + 开传再拒**、
-SHA-256 不符释放、缺段完成拒绝、reaper 超时回收、超大段、取走后再报仍重复、种子幂等。
+SHA-256 不符释放、缺段完成拒绝、reaper 超时回收、超大段、取走后再报仍重复、种子幂等，以及本次新增：
+**暂存文件丢失改回待补传并原会话修复入档**、**同长度坏段只回收坏段不毁整份暂存**、
+**丢段+坏段一次核验列齐全部段号**、**补传途中额度不足保留进度、释放后再试成功**、
+**逐段 SHA-256 入账与同长度异内容重传 409**、**旧账本（无摘要列）升级后按长度核验不打断在途会话**。
 
 ### 一键端到端核对（真实 gunicorn + HTTP）
 
@@ -163,18 +185,27 @@ SHA-256 不符释放、缺段完成拒绝、reaper 超时回收、超大段、�
 bash scripts/verify.sh /path/to/venv/bin/python
 ```
 
-脚本会：跑 pytest → 播种并在 `127.0.0.1:8011` 起 256MiB 服务跑 `scripts/e2e_check.py core`（同组交错 + 半途断开）
-与 `seedcheck` → 在 `:8012` 起 `BODY_QUOTA_BYTES=100000` 服务跑 `quota` 场景 → 校验 compose YAML。
+脚本会：跑 pytest → 播种并在 `127.0.0.1:8011` 起 256MiB 服务跑 `scripts/e2e_check.py core`（同组交错 + 半途断开）、
+`repair`（丢段/坏段核验修复 + 整件摘要不符）与 `seedcheck` → 在 `:8012` 起 `BODY_QUOTA_BYTES=100000`
+服务跑 `quota` 场景 → 校验 compose YAML。
 
 本次交付前在构建沙箱中的实测结果（Python 3.11.2 + Flask 3.1.3 + gunicorn 27，venv）：
 
 ```
-pytest        : PASS  (15 passed in ~0.5s)
+pytest        : PASS  (22 passed in ~0.8s)
 e2e core      : PASS  (核心场景 16/16)
                 - 同组交错：两份 300KiB 等长异内容、10 段 Barrier 并发；
                   A=duplicate / B=archived；canonical SHA 与赢家一致；下载 300000 字节逐位一致；重复件 409
                 - 半途断开：1.5MiB/64KiB，发 8 段（524288B）后 abort；
                   中途 reserved=524288 → 断开后 reserved=0；迟到分段 409
+e2e repair    : PASS  (核验修复 24/24)
+                - 50000B/5 段，制造段1磁盘丢失 + 段3同长度改坏；complete → 409 chunks_need_reupload
+                  reupload_seqs=[1,3]、missing=[1]、corrupt=[3]、scanned_bytes=40000（丢失段读不到）
+                  坏段释放 20000B（reserved 50000→30000，好段 0/2/4 保留）
+                - 原会话只补段1+段3：网页补传量 resent=20000B（好段不重发）→ 再核验入档，
+                  scanned_bytes=50000，下载 50000 字节逐位一致
+                - 错误声明 SHA：各段完好但整件摘要不符 → 422 verify_failed（scanned_bytes=50000），
+                  会话 failed、暂存目录删除、预留回到开传前
 e2e seedcheck : PASS  (6/6) 两个内置组各 128KiB，下载字节与 SHA-256 一致
 e2e quota     : PASS  (16/16)
                 - 上限 100000；A(pay-gateway,80k/10段) 发 5 段停在 50k 并暂停
@@ -185,11 +216,13 @@ e2e quota     : PASS  (16/16)
 compose yaml  : PASS
 ```
 
-### 浏览器 DOM 级冒烟（jsdom，15/15 通过）
+### 浏览器 DOM 级冒烟（jsdom，22/22 通过）
 
 用 jsdom 加载真实 `/` 页面并执行 `static/app.js`（注入 fetch/WebCrypto），模拟真实点击：
-样例上传 256KiB 走 Web Crypto→4 段→归档→额度/归档渲染；4MiB 慢传暂停（服务端 reserved=524288）→断开（reserved 归 0）；
-“同组交错双发”按钮产生两张并发卡片，服务端恰为 1 canonical + 1 duplicate，卡片终态正确。
+样例上传 256KiB 走 Web Crypto→4 段→归档（卡片展示核验读盘字节）；
+**核验修复链路：160 小段传输中途暂停 → 外部制造段 1 丢失 + 段 3 同长度改坏 → 继续后卡片自动收到
+`chunks_need_reupload` 并只补这两段（实测网页补传量 2500B、好段不重发）→ 入档，卡片明确列出问题段号与释放额度**；
+错误声明 SHA 的会话走到 `verify_failed`。
 内置 `static/sha256.js` 另用 Node `crypto` 对照 13 种长度（含 0/55/56/64 边界）与 `abc` 标准向量，全部一致。
 
 > 复现 jsdom 冒烟需要 `npm i jsdom@24` 于临时目录并运行驱动（驱动位于构建临时目录，不在仓库内）；
@@ -215,12 +248,12 @@ compose yaml  : PASS
 │   ├── templates/index.html    # 归档页
 │   └── static/
 │       ├── styles.css
-│       ├── app.js            # 并行上传状态机 + 归档渲染 + 轮询/心跳
+│       ├── app.js            # 并行上传状态机 + 核验修复定向补传 + 归档渲染 + 轮询/心跳
 │       └── sha256.js          # 纯 JS SHA-256 兜底
-├── tests/test_archive.py      # 15 项集成测试
+├── tests/test_archive.py      # 22 项集成测试
 └── scripts/
-    ├── e2e_check.py           # 真实 HTTP 演练：wait/core/quota/seedcheck/all（纯标准库）
-    └── verify.sh              # 一键核对（pytest + 双服务 e2e + compose 校验）
+    ├── e2e_check.py           # 真实 HTTP 演练：wait/core/repair/quota/seedcheck/all（纯标准库）
+    └── verify.sh              # 一键核对（pytest + 三服务 e2e + compose 校验）
 ```
 
 ## 8. 待完成 / 已知限制

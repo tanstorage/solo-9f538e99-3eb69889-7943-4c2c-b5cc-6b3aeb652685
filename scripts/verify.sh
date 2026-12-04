@@ -79,6 +79,11 @@ run_e2e core --base "$CORE_BASE"
 CORE_RC=$?
 
 echo
+echo "---------- 2c. 核验修复：丢段/坏段定向补传 + 整件摘要不符 ----------"
+run_e2e repair --base "$CORE_BASE" --data-dir "$WORK/core-data"
+REPAIR_RC=$?
+
+echo
 echo "---------- 2b. 内置样例播种校验 ----------"
 run_e2e seedcheck --base "$CORE_BASE"
 SEED_RC=$?
@@ -144,6 +149,7 @@ echo "############################################################"
 echo "# 核对结果汇总"
 echo "  pytest        : $([ "$PYTEST_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e core      : $([ "$CORE_RC" -eq 0 ] && echo PASS || echo FAIL)"
+echo "  e2e repair    : $([ "$REPAIR_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e seedcheck : $([ "$SEED_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  e2e quota     : $([ "$QUOTA_RC" -eq 0 ] && echo PASS || echo FAIL)"
 echo "  compose yaml  : $([ "$YAML_RC" -eq 0 ] && echo PASS || echo FAIL)"
@@ -151,7 +157,7 @@ echo "  临时工作目录  : $WORK"
 echo "############################################################"
 
 if [ "$PYTEST_RC" -eq 0 ] && [ "$CORE_RC" -eq 0 ] && [ "$SEED_RC" -eq 0 ] \
-   && [ "$QUOTA_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ]; then
+   && [ "$QUOTA_RC" -eq 0 ] && [ "$YAML_RC" -eq 0 ] && [ "$REPAIR_RC" -eq 0 ]; then
   echo "ALL CHECKS PASSED"
   exit 0
 fi

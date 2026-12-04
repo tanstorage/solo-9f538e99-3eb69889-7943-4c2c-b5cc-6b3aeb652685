@@ -5,6 +5,8 @@
   wait       等待 /healthz 就绪
   core       同组上报交错并发 + 传到一半断开（题目要求的两个情形）
   quota      小额度下：慢传半途占位 → 另一服务先入档 → 慢传途中被退回 → 取走后恢复
+  repair     核验修复：已收段磁盘丢失 / 同长度改坏 → 一次列齐、改回待补传、
+             原会话只补问题段后入档；另测整件摘要不符仍 422 回收暂存
   seedcheck  校验两个内置服务的种子样例已归档且可下载、哈希一致
   all        core + seedcheck
 
@@ -25,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 CHUNK = 32_768
@@ -360,6 +363,132 @@ def mode_quota(base: str) -> int:
     return checks.summary()
 
 
+def mode_repair(base: str, data_dir: str | None = None) -> int:
+    """核验与续传修复演练（真实 HTTP；损坏动作直接落在服务端暂存文件上）。"""
+    checks = Checks("核验修复：丢段/坏段一次列齐、定向补传、额度归还；整件摘要不符仍失败")
+    ts = int(time.time())
+    cs = 10_000
+    service, build = "pay-gateway", f"e2e-repair-{ts}"
+    size = 50_000  # 5 段
+    data = blob(size, 7070)
+
+    q_before = get_quota(base)
+    uid = init_upload(base, service, build, data, cs)
+    send_all(base, uid, data, cs)
+    q_full = get_quota(base)
+    checks.expect(q_full["reserved_bytes"] - q_before["reserved_bytes"] == size,
+                  "全部到齐后本会话按 50000 字节占预留",
+                  f"reserved_delta={q_full['reserved_bytes'] - q_before['reserved_bytes']}")
+
+    staging_parts = Path(data_dir) / "staging" / uid / "parts" if data_dir else None
+    if staging_parts is None or not staging_parts.exists():
+        checks.expect(False, "可定位服务端暂存目录（--data-dir 指向 DATA_DIR）",
+                      f"data_dir={data_dir}")
+        return checks.summary()
+
+    # 同时制造：段 1 文件丢失 + 段 3 同长度改坏（一次核验应列齐 [1,3]）
+    lost_path = staging_parts / f"{1:08d}.part"
+    corrupt_path = staging_parts / f"{3:08d}.part"
+    lost_bytes = lost_path.stat().st_size
+    raw = bytearray(corrupt_path.read_bytes())
+    raw[0] ^= 0xFF
+    corrupt_path.write_bytes(bytes(raw))
+    lost_path.unlink()
+
+    st, _, body = complete(base, uid)
+    checks.expect(st == 409 and body.get("error") == "chunks_need_reupload",
+                  "核验返回 409 chunks_need_reupload（而不是直接失败回收整份）",
+                  f"status={st}, body={body}")
+    if st == 409 and body.get("error") == "chunks_need_reupload":
+        checks.expect(body["reupload_seqs"] == [1, 3],
+                      "缺失段与坏段一次列齐 [1, 3]", str(body["reupload_seqs"]))
+        checks.expect(body["missing_seqs"] == [1] and body["corrupt_seqs"] == [3],
+                      "区分缺失段 [1] 与损坏段 [3]",
+                      f"missing={body.get('missing_seqs')} corrupt={body.get('corrupt_seqs')}")
+        expected_released = lost_bytes + cs
+        checks.expect(body["released_reserved_bytes"] == expected_released,
+                      "坏段空间归还额度",
+                      f"released={body['released_reserved_bytes']} expected={expected_released}")
+        checks.expect(body["scanned_bytes"] == size - lost_bytes,
+                      "scanned_bytes 如实记录从文件读出的字节（丢失段读不到）",
+                      f"scanned={body.get('scanned_bytes')}")
+        q = get_quota(base)
+        checks.expect(q["reserved_bytes"] == q_full["reserved_bytes"] - expected_released,
+                      "归还后本会话预留下降，完好段仍占额度",
+                      f"reserved={q['reserved_bytes']}")
+
+    # 网页视角：GET 会话状态的 missing_seqs 已包含问题段（next_seq 不再跳过）
+    st, _, status_body = request(base, "GET", f"/api/uploads/{uid}")
+    checks.expect(status_body["missing_seqs"] == [1, 3]
+                  and status_body["next_seq"] == 1
+                  and status_body["status"] == "active",
+                  "会话状态把问题段列为缺失且仍 active", str(status_body.get("missing_seqs")))
+    good_parts = sorted(p.name for p in staging_parts.glob("*.part"))
+    checks.expect(good_parts == [f"{s:08d}.part" for s in (0, 2, 4)],
+                  "完好分段文件原样保留", str(good_parts))
+
+    # 用原会话只补这两段（记录网页补传量）
+    resent = 0
+    for seq in (1, 3):
+        part = data[seq * cs:(seq + 1) * cs]
+        rst, _, rbody = request(base, "POST", f"/api/uploads/{uid}/chunks/{seq}", raw=part)
+        checks.expect(rst == 200, f"原会话补传段 {seq} 被接受", f"status={rst} {rbody}")
+        resent += len(part)
+    checks.expect(resent == expected_released,
+                  "网页补传量恰好等于问题段字节（好段不重发）",
+                  f"resent={resent} expected={expected_released}")
+    st, _, sa = request(base, "GET", f"/api/uploads/{uid}")
+    checks.expect(sa["received_bytes"] == size and sa["missing_seqs"] == [],
+                  "补传后账本恢复全量已收", f"received={sa.get('received_bytes')}")
+
+    st, _, comp = complete(base, uid)
+    checks.expect(st == 200 and comp.get("result") == "archived",
+                  "再次核验通过并入档", f"status={st} result={comp.get('result')}")
+    if st == 200:
+        checks.expect(comp.get("scanned_bytes") == size,
+                      "成功响应记录核验读盘字节=50000", str(comp.get("scanned_bytes")))
+    dl_status, dl_bytes = raw_download(base, uid)
+    checks.expect(dl_status == 200 and dl_bytes == data,
+                  "入档载荷与原始字节逐位一致", f"status={dl_status} bytes={len(dl_bytes)}")
+    q = get_quota(base)
+    checks.expect(q["stored_bytes"] - q_before["stored_bytes"] == size
+                  and q["reserved_bytes"] == q_before["reserved_bytes"],
+                  "入档后本会话字节从预留转入实存（其它会话不受影响）",
+                  f"stored_delta={q['stored_bytes'] - q_before['stored_bytes']} "
+                  f"reserved_delta={q['reserved_bytes'] - q_before['reserved_bytes']}")
+
+    # ---- 整件摘要不符：各段完好但声明哈希是错的 → 仍判 422 并回收暂存 ----
+    q_before_bad = get_quota(base)
+    wrong_build = f"e2e-repair-badsum-{ts}"
+    wrong_sha = hashlib.sha256(blob(size, 9090)).hexdigest()
+    st, _, init_body = request(
+        base, "POST", "/api/uploads",
+        json_body={"service": "auth-core", "build": wrong_build, "size": size,
+                   "sha256": wrong_sha, "chunk_size": cs, "reporter": "e2e"},
+    )
+    checks.expect(st == 201, "错误摘要会话可正常建立", str(init_body.get("error")))
+    uid_bad = init_body["upload_id"]
+    send_all(base, uid_bad, data, cs)
+    st, _, vf = complete(base, uid_bad)
+    checks.expect(st == 422 and vf.get("error") == "verify_failed",
+                  "整件 SHA-256 与声明不符仍判 422 verify_failed", f"status={st} {vf.get('error')}")
+    if st == 422:
+        checks.expect(vf["details"]["actual_sha256"] == hashlib.sha256(data).hexdigest(),
+                      "422 明细回带实际摘要")
+        checks.expect(vf["details"]["scanned_bytes"] == size,
+                      "422 明细记录核验读盘字节", str(vf["details"].get("scanned_bytes")))
+    st, _, sb = request(base, "GET", f"/api/uploads/{uid_bad}")
+    checks.expect(sb["status"] == "failed", "会话转 failed")
+    q_after_bad = get_quota(base)
+    checks.expect(q_after_bad["reserved_bytes"] == q_before_bad["reserved_bytes"],
+                  "失败后本会话暂存回收、预留回到开传前",
+                  f"reserved={q_after_bad['reserved_bytes']}")
+    leftover = Path(data_dir) / "staging" / uid_bad
+    checks.expect(not leftover.exists(), "失败会话暂存目录已删除")
+
+    return checks.summary()
+
+
 def mode_seedcheck(base: str) -> int:
     checks = Checks("内置样例播种校验")
     expected = [("pay-gateway", "v2.1.0-rc3"), ("auth-core", "v1.8.2")]
@@ -379,9 +508,14 @@ def mode_seedcheck(base: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="归档服务 HTTP 演练")
-    parser.add_argument("mode", choices=["wait", "core", "quota", "seedcheck", "all"])
+    parser.add_argument("mode", choices=["wait", "core", "quota", "repair", "seedcheck", "all"])
     parser.add_argument("--base", default="http://127.0.0.1:8000")
     parser.add_argument("--timeout", type=float, default=40.0)
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="服务端 DATA_DIR（repair 模式需要直接操作暂存文件模拟丢段/坏段）",
+    )
     args = parser.parse_args()
 
     if args.mode == "wait":
@@ -390,6 +524,8 @@ def main() -> int:
         return mode_core(args.base)
     if args.mode == "quota":
         return mode_quota(args.base)
+    if args.mode == "repair":
+        return mode_repair(args.base, args.data_dir)
     if args.mode == "seedcheck":
         return mode_seedcheck(args.base)
     rc = 0

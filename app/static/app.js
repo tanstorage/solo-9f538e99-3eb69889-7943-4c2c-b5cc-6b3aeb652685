@@ -253,6 +253,10 @@
       this.chunkCount = 0;
       this.nextSeq = 0;
       this.bytesSent = 0;
+      // 核验发现丢段/坏段后的定向补传：只重发服务端列出的段号
+      this.repairRounds = 0;
+      this.repairSeqs = [];
+      this.reuploadBytes = 0;
       this.paused = false;
       this.aborted = false;
       this.busy = false;
@@ -345,19 +349,28 @@
       refreshAll();
     }
 
-    async sendLoop() {
-      while (this.nextSeq < this.chunkCount) {
+    async sendLoop(seqList = null) {
+      // 定向补传时只遍历服务端给出的段号（原会话、完好段不重发）；
+      // 常规发送则按 nextSeq 顺序推进。
+      const targeted = Array.isArray(seqList) && seqList.length > 0;
+      const seqs = targeted
+        ? seqList.slice().sort((a, b) => a - b)
+        : null;
+      let cursor = 0;
+      while (targeted ? cursor < seqs.length : this.nextSeq < this.chunkCount) {
         if (this.aborted) return;
         await this.waitGate();
         if (this.aborted) return;
 
-        const seq = this.nextSeq;
+        const seq = targeted ? seqs[cursor] : this.nextSeq;
         const start = seq * this.chunkSize;
         const end = Math.min(start + this.chunkSize, this.totalBytes);
         const chunk = this.spec.blob.slice(start, end);
 
         this.busy = true;
-        this.message = `发送第 ${seq + 1}/${this.chunkCount} 段（${humanBytes(chunk.size)}）…`;
+        this.message = targeted
+          ? `补传第 ${seq + 1}/${this.chunkCount} 段（${humanBytes(chunk.size)}，第 ${this.repairRounds} 轮修复）…`
+          : `发送第 ${seq + 1}/${this.chunkCount} 段（${humanBytes(chunk.size)}）…`;
         this.render();
 
         let resp;
@@ -378,10 +391,16 @@
         this.busy = false;
 
         if (!resp.ok) {
-          this.handleRejection(resp, "接收分段");
+          // 额度不足（含补传途中）：保留进度，卡片停在可重试状态，等有空间再试
+          this.handleRejection(resp, targeted ? "补传分段" : "接收分段");
           return;
         }
 
+        if (targeted) {
+          // 定向补传：记录本卡片实际补传量，进度以服务端账本为准
+          this.reuploadBytes += chunk.size;
+          cursor += 1;
+        }
         // 以服务端账本为准推进（幂等重传也安全）
         const st = resp.data;
         this.nextSeq = (st.received_seqs || []).length;
@@ -401,6 +420,34 @@
       this.render();
       const resp = await api(`/api/uploads/${this.uid}/complete`, { method: "POST" });
       if (!resp.ok) {
+        if (resp.status === 409 && resp.data?.error === "chunks_need_reupload") {
+          // 核验发现已收段丢失或与接收时内容不符：服务端已把这些段改回待补传，
+          // 完好段保留并照常占额度。用原会话只补列出的段号。
+          const d = resp.data;
+          const seqs = Array.isArray(d.reupload_seqs) ? d.reupload_seqs : [];
+          this.repairRounds += 1;
+          this.repairSeqs = seqs;
+          this.errorDetail = {
+            phase: "verify",
+            text: `核验发现 ${d.reupload_count ?? seqs.length} 个分段需补传`
+              + `（段号 ${seqs.map((s) => s + 1).join(", ")}；缺失 ${(d.missing_seqs || []).length} 段、损坏 ${(d.corrupt_seqs || []).length} 段），`
+              + `已改回待补传并释放 ${humanBytes(d.released_reserved_bytes || 0)} 预留，完好段保留`,
+          };
+          this.message = this.errorDetail.text;
+          this.stage = "sending";
+          this.render();
+          toast(`核验发现 ${seqs.length} 个问题段（${seqs.map((s) => s + 1).join(", ")}），仅补传这些段`, "warn", 7000);
+          refreshQuota();
+          if (this.repairRounds > 5) {
+            this.stage = "error";
+            this.errorDetail = { phase: "verify", text: "补传轮次超过上限仍未通过核验，请断开后重新上报" };
+            this.message = this.errorDetail.text;
+            this.render();
+            return;
+          }
+          await this.sendLoop(seqs);
+          return;
+        }
         if (resp.status === 422) {
           this.stage = "verify_failed";
           const det = resp.data?.details || {};
@@ -422,10 +469,15 @@
       this.result = resp.data;
       this.stage = resp.data.result; // archived | duplicate
       this.bytesSent = this.totalBytes;
+      const scanned = resp.data.scanned_bytes;
       this.message =
         resp.data.result === "archived"
-          ? "核验通过：成为该服务/构建的首份转储，已入档"
+          ? `核验通过：成为该服务/构建的首份转储，已入档（核验读盘 ${humanBytes(scanned ?? this.totalBytes)} 字节）`
           : "核验通过：同组已有首份，本件登记为重复（载荷已释放）";
+      if (this.repairRounds > 0) {
+        this.message += `；共定向补传 ${this.repairRounds} 轮、${this.repairSeqs.length || 0} 段、${humanBytes(this.reuploadBytes)}`;
+        toast(`补传完成：网页实际补传 ${humanBytes(this.reuploadBytes)}（仅问题段）`, "success", 7000);
+      }
       this.render();
       toast(
         resp.data.result === "archived"
@@ -468,17 +520,20 @@
       if (!this.uid) { this.start(); return; }
       this.errorDetail = null;
       this.stage = "sending";
-      // 先与服务端对齐进度
+      // 先与服务端对齐进度：只补账本缺失的段（含核验改回待补传的问题段）
       const r = await api(`/api/uploads/${this.uid}`);
+      let missing = null;
       if (r.ok) {
         this.nextSeq = r.data.next_seq;
         this.bytesSent = r.data.received_bytes;
+        missing = Array.isArray(r.data.missing_seqs) ? r.data.missing_seqs : null;
         if (r.data.status === "aborted") { this.stage = "aborted"; this.render(); return; }
       }
       this.paused = false;
       this.releaseGate();
       this.render();
-      this.sendLoop();
+      // 有明确缺段清单就定向补传；否则按 next_seq 顺序续发
+      this.sendLoop(missing && missing.length ? missing : null);
     }
 
     async disconnect() {

@@ -480,9 +480,15 @@ def test_missing_chunks_complete_rejected(env: Env):
     uid = r.get_json()["upload_id"]
     send_chunks(env.client, uid, data, 4096, seqs=range(3))
     comp = env.client.post(f"/api/uploads/{uid}/complete")
-    assert comp.status_code == 409 and comp.get_json()["error"] == "chunks_missing"
-    # 补齐后可完成
+    assert comp.status_code == 409
+    body = comp.get_json()
+    assert body["error"] == "chunks_need_reupload"
+    # 账本本来就缺的段一次列齐，且已反映到会话状态的 missing_seqs
+    assert body["reupload_seqs"] == list(range(3, 8))
+    assert body["missing_seqs"] == list(range(3, 8))
     st = env.client.get(f"/api/uploads/{uid}").get_json()
+    assert st["missing_seqs"] == list(range(3, 8))
+    # 补齐后可完成
     for seq in st["missing_seqs"]:
         part = data[seq * 4096 : (seq + 1) * 4096]
         cr = env.client.post(
@@ -492,6 +498,250 @@ def test_missing_chunks_complete_rejected(env: Env):
         assert cr.status_code == 200
     comp2 = env.client.post(f"/api/uploads/{uid}/complete")
     assert comp2.status_code == 200 and comp2.get_json()["result"] == "archived"
+
+
+# --------------------------------------------- 核验修复：丢段/坏段一次列齐、改回待补传
+def test_lost_part_file_is_marked_pending_and_reupload_repairs(env: Env):
+    """暂存文件后来丢失：核验把该段改回待补传，原会话补这一段即可入档。"""
+    data = blob(30_000, 4)
+    cs = 4096
+    r = init_upload(env.client, "pay-gateway", "lost-part", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(env.client, uid, data, cs)
+    assert env.storage.quota()["reserved_bytes"] == 30_000
+
+    # 模拟段文件在磁盘上丢失（账本仍显示已收 → 旧逻辑会让网页永远跳过）
+    lost_path = env.storage.part_path(uid, 2)
+    lost_size = lost_path.stat().st_size
+    lost_path.unlink()
+
+    comp = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 409
+    body = comp.get_json()
+    assert body["error"] == "chunks_need_reupload"
+    assert body["reupload_seqs"] == [2]
+    assert body["missing_seqs"] == [2] and body["corrupt_seqs"] == []
+    # 扫描字节如实反映从文件读出的量（丢失段读不到）
+    assert body["scanned_bytes"] == 30_000 - lost_size
+    # 坏段空间归还额度，会话仍 active、好段保留
+    assert body["released_reserved_bytes"] == lost_size
+    q = env.storage.quota()
+    assert q["reserved_bytes"] == 30_000 - lost_size
+    st = env.client.get(f"/api/uploads/{uid}").get_json()
+    assert st["status"] == "active" and st["missing_seqs"] == [2]
+    assert not env.storage.part_path(uid, 2).exists()
+    assert env.storage.part_path(uid, 0).exists()  # 好段还在
+
+    # 网页用原会话只补段 2
+    repair = env.client.post(
+        f"/api/uploads/{uid}/chunks/2", data=data[2 * cs:3 * cs],
+        content_type="application/octet-stream",
+    )
+    assert repair.status_code == 200
+    assert env.storage.quota()["reserved_bytes"] == 30_000
+
+    comp2 = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp2.status_code == 200
+    payload = comp2.get_json()
+    assert payload["result"] == "archived"
+    assert payload["scanned_bytes"] == 30_000  # 成功路径记录核验读盘字节
+    dl = env.client.get(f"/api/dumps/{uid}/download")
+    assert dl.status_code == 200 and dl.data == data
+
+
+def test_corrupted_same_length_chunk_repairs_without_wiping_staging(env: Env):
+    """同长度坏段：只回收坏段额度、保留好段，补传后入档（旧逻辑会毁掉整份暂存）。"""
+    data = blob(30_000, 4)
+    cs = 4096
+    r = init_upload(env.client, "pay-gateway", "corrupt-part", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(env.client, uid, data, cs)
+
+    # 同长度改坏第 3 段
+    target = env.storage.part_path(uid, 3)
+    raw = bytearray(target.read_bytes())
+    raw[0] ^= 0xFF
+    target.write_bytes(bytes(raw))
+
+    comp = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 409
+    body = comp.get_json()
+    assert body["error"] == "chunks_need_reupload"
+    assert body["corrupt_seqs"] == [3] and body["reupload_seqs"] == [3]
+    assert body["released_reserved_bytes"] == cs
+    # 会话不失败、暂存不整体回收
+    st = env.client.get(f"/api/uploads/{uid}").get_json()
+    assert st["status"] == "active" and st["missing_seqs"] == [3]
+    assert env.storage.upload_dir(uid).exists()
+    for seq in range(8):
+        if seq == 3:
+            continue
+        assert env.storage.part_path(uid, seq).exists()
+    q = env.storage.quota()
+    assert q["reserved_bytes"] == 30_000 - cs
+
+    # 原会话补传坏段（同序号同长度，幂等路径接受新字节）
+    repair = env.client.post(
+        f"/api/uploads/{uid}/chunks/3", data=data[3 * cs:4 * cs],
+        content_type="application/octet-stream",
+    )
+    assert repair.status_code == 200
+    assert repair.get_json()["received_bytes"] == 30_000
+    comp2 = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp2.status_code == 200 and comp2.get_json()["result"] == "archived"
+    dl = env.client.get(f"/api/dumps/{uid}/download")
+    assert dl.data == data
+
+
+def test_verification_lists_all_bad_seqs_in_one_pass(env: Env):
+    """多个段同时出问题（丢失+改坏）时，一次核验列齐全部段号。"""
+    data = blob(40_000, 21)
+    cs = 4096
+    r = init_upload(env.client, "pay-gateway", "multi-bad", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(env.client, uid, data, cs)
+
+    env.storage.part_path(uid, 1).unlink()           # 丢失
+    env.storage.part_path(uid, 5).unlink()           # 丢失
+    for bad_seq in (3, 7):                          # 同长度改坏
+        p = env.storage.part_path(uid, bad_seq)
+        raw = bytearray(p.read_bytes())
+        raw[0] ^= 0x01
+        p.write_bytes(bytes(raw))
+
+    comp = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 409
+    body = comp.get_json()
+    assert body["error"] == "chunks_need_reupload"
+    assert body["reupload_seqs"] == [1, 3, 5, 7]
+    assert body["missing_seqs"] == [1, 5]
+    assert body["corrupt_seqs"] == [3, 7]
+    assert body["reupload_count"] == 4
+    # 全部改回待补传，GET 状态与 next_seq 都指向这些段
+    st = env.client.get(f"/api/uploads/{uid}").get_json()
+    assert st["missing_seqs"] == [1, 3, 5, 7]
+    assert st["next_seq"] == 1
+    # 其余好段一个不少
+    remaining = sorted(
+        int(p.name[:8])
+        for p in (env.storage.upload_dir(uid) / "parts").glob("*.part")
+    )
+    assert remaining == [s for s in range(10) if s not in {1, 3, 5, 7}]
+
+    # 只补这四段 → 成功
+    for seq in body["reupload_seqs"]:
+        part = data[seq * cs:(seq + 1) * cs]
+        rr = env.client.post(
+            f"/api/uploads/{uid}/chunks/{seq}", data=part,
+            content_type="application/octet-stream",
+        )
+        assert rr.status_code == 200
+    ok = env.client.post(f"/api/uploads/{uid}/complete")
+    assert ok.status_code == 200 and ok.get_json()["result"] == "archived"
+
+
+def test_repair_reupload_respects_quota_and_keeps_progress(env: Env):
+    """补传坏段途中额度不足：被退段不落账，等空间释放后再试成功。"""
+    data = blob(50_000, 55)
+    cs = 10_000
+    r = init_upload(env.client, "auth-core", "repair-quota", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(env.client, uid, data, cs)  # 50k 占满 200k 额度的一部分
+
+    # 改坏段 1（10k），核验把它改回待补传并释放 10k → 预留回到 40k
+    p = env.storage.part_path(uid, 1)
+    raw = bytearray(p.read_bytes()); raw[0] ^= 0xFF; p.write_bytes(bytes(raw))
+    comp = env.client.post(f"/api/uploads/{uid}/complete")
+    assert comp.status_code == 409
+    assert comp.get_json()["reupload_seqs"] == [1]
+    assert env.storage.quota()["reserved_bytes"] == 40_000
+
+    # 用另一个会话把额度吃到仅剩 5k：150k 归档 + 40k 预留 = 190k，可用 10k；
+    # 再造一个 5k 暂存把可用压到 5k，10k 的补段必须被退回
+    other = blob(150_000, 66)
+    ro = init_upload(env.client, "pay-gateway", "space-eater", other, cs)
+    uid_o = ro.get_json()["upload_id"]
+    send_chunks(env.client, uid_o, other, cs)
+    co = env.client.post(f"/api/uploads/{uid_o}/complete")
+    assert co.get_json()["result"] == "archived"
+    tiny = blob(5_000, 67)
+    rt = init_upload(env.client, "pay-gateway", "tiny-hold", tiny, 5_000)
+    uid_t = rt.get_json()["upload_id"]
+    send_chunks(env.client, uid_t, tiny, 5_000)
+    q = env.storage.quota()
+    assert q["available_bytes"] == 5_000
+
+    # 补传段 1（10k）→ 中途 413，进度保留、坏段仍待补
+    bounce = env.client.post(
+        f"/api/uploads/{uid}/chunks/1", data=data[10_000:20_000],
+        content_type="application/octet-stream",
+    )
+    assert bounce.status_code == 413
+    assert bounce.get_json()["details"]["stage"] == "chunk"
+    st = env.client.get(f"/api/uploads/{uid}").get_json()
+    assert st["missing_seqs"] == [1] and st["received_bytes"] == 40_000
+
+    # 取走归档释放 150k 后再补 → 成功并入档
+    assert env.client.post(f"/api/dumps/{uid_o}/pickup").status_code == 200
+    retry = env.client.post(
+        f"/api/uploads/{uid}/chunks/1", data=data[10_000:20_000],
+        content_type="application/octet-stream",
+    )
+    assert retry.status_code == 200
+    ok = env.client.post(f"/api/uploads/{uid}/complete")
+    assert ok.status_code == 200 and ok.get_json()["result"] == "archived"
+    dl = env.client.get(f"/api/dumps/{uid}/download")
+    assert dl.data == data
+
+
+def test_chunk_sha256_recorded_and_conflicting_reupload_rejected(env: Env):
+    data = blob(20_000, 8)
+    cs = 4096
+    r = init_upload(env.client, "auth-core", "digest-ledger", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(env.client, uid, data, cs)
+
+    row = env.storage.db.execute(
+        "SELECT sha256 FROM chunks WHERE upload_id=? AND seq=0", (uid,)
+    ).fetchone()
+    assert row["sha256"] == hashlib.sha256(data[:cs]).hexdigest()
+
+    # 同序号同长度但内容不同的“重传”不能静默覆盖已收字节
+    conflict = env.client.post(
+        f"/api/uploads/{uid}/chunks/0", data=b"z" * cs,
+        content_type="application/octet-stream",
+    )
+    assert conflict.status_code == 409
+    assert conflict.get_json()["error"] == "chunk_conflict"
+    # 原字节未被破坏，仍可正常核验
+    ok = env.client.post(f"/api/uploads/{uid}/complete")
+    assert ok.status_code == 200 and ok.get_json()["result"] == "archived"
+
+
+def test_legacy_chunk_rows_without_digest_verify_by_length(env: Env, tmp_path):
+    """旧账本（chunks.sha256 为 NULL）升级后：按长度/存在性核验，不阻塞旧会话。"""
+    settings = Settings(
+        data_dir=tmp_path / "legacy-data",
+        quota_bytes=200_000,
+        default_chunk_size=4096,
+        max_chunk_bytes=65_536,
+        reaper_enabled=False,
+        seed_samples=False,
+    )
+    app = create_app(settings)
+    c = app.test_client()
+    storage = app.extensions["storage"]
+    data = blob(20_000, 99)
+    cs = 4096
+    r = init_upload(c, "pay-gateway", "legacy", data, cs)
+    uid = r.get_json()["upload_id"]
+    send_chunks(c, uid, data, cs)
+    # 模拟升级前的旧账本：抹掉段摘要
+    storage.db.execute("UPDATE chunks SET sha256=NULL WHERE upload_id=?", (uid,))
+
+    ok = c.post(f"/api/uploads/{uid}/complete")
+    assert ok.status_code == 200 and ok.get_json()["result"] == "archived"
+    assert ok.get_json()["scanned_bytes"] == 20_000
 
 
 # ------------------------------------------------------------- reaper

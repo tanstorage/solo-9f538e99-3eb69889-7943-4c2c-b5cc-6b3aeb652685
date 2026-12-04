@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ from typing import Any
 
 from .catalog import service_label
 from .config import Settings
+
+logger = logging.getLogger("archive")
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -97,6 +100,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     upload_id   TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
     seq         INTEGER NOT NULL,
     bytes       INTEGER NOT NULL,
+    sha256      TEXT,                              -- 接收时该段字节的 SHA-256（旧账本升级前为 NULL）
     PRIMARY KEY (upload_id, seq)
 );
 CREATE TABLE IF NOT EXISTS groups (
@@ -146,7 +150,19 @@ class Storage:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate_schema()
         self.reconcile_files()
+
+    def _migrate_schema(self) -> None:
+        """旧账本升级：补齐 chunks.sha256 列。
+
+        升级前已在途的旧会话该列为 NULL，核验时只做长度/存在性校验，
+        等对应分段被补传后即带上接收时摘要（可等旧会话结束后再升级）。
+        """
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(chunks)")}
+        if "sha256" not in cols:
+            self.db.execute("ALTER TABLE chunks ADD COLUMN sha256 TEXT")
+            logger.warning("账本迁移：chunks 表补充 sha256 列（旧在途分段仅按长度核验）")
 
     # ------------------------------------------------------------------ paths
     def upload_dir(self, uid: str) -> Path:
@@ -384,14 +400,37 @@ class Storage:
                 )
 
             existing = self.db.execute(
-                "SELECT bytes FROM chunks WHERE upload_id=? AND seq=?", (uid, seq)
+                "SELECT bytes, sha256 FROM chunks WHERE upload_id=? AND seq=?", (uid, seq)
             ).fetchone()
             if existing is not None:
-                # 幂等重传：同序号同长度直接视为成功（断点续传/网络重试）
+                # 幂等重传：同序号同长度直接视为成功（断点续传/网络重试）。
+                # 摘要一致则原样保留；旧账本（sha256 为 NULL）仅按长度确认。
                 if existing["bytes"] == n:
                     part = self.part_path(uid, seq)
                     if not part.exists():
+                        # 账本有记录但文件已丢失：用本次重传字节补写并登记摘要
                         self._write_part(uid, seq, data)
+                        digest_hex = hashlib.sha256(data).hexdigest()
+                        self.db.execute(
+                            "UPDATE chunks SET sha256=? WHERE upload_id=? AND seq=?",
+                            (digest_hex, uid, seq),
+                        )
+                        return self.upload_status(uid)
+                    if existing["sha256"] is not None:
+                        incoming_digest = hashlib.sha256(data).hexdigest()
+                        if incoming_digest != existing["sha256"]:
+                            raise ApiError(
+                                409,
+                                "chunk_conflict",
+                                f"第 {seq} 段已以不同内容提交（同序号同长度但字节不一致）",
+                                payload={
+                                    "details": {
+                                        "seq": seq,
+                                        "stored_sha256": existing["sha256"],
+                                        "incoming_sha256": incoming_digest,
+                                    }
+                                },
+                            )
                     return self.upload_status(uid)
                 raise ApiError(
                     409,
@@ -400,6 +439,7 @@ class Storage:
                 )
 
             now = time.time()
+            incoming_digest = hashlib.sha256(data).hexdigest()
             self.db.execute("BEGIN IMMEDIATE")
             tmp_path: Path | None = None
             try:
@@ -425,8 +465,8 @@ class Storage:
                     )
                 tmp_path = self._write_part(uid, seq, data, atomic_tmp=True)
                 self.db.execute(
-                    "INSERT INTO chunks (upload_id, seq, bytes) VALUES (?, ?, ?)",
-                    (uid, seq, n),
+                    "INSERT INTO chunks (upload_id, seq, bytes, sha256) VALUES (?, ?, ?, ?)",
+                    (uid, seq, n, incoming_digest),
                 )
                 self.db.execute(
                     """
@@ -566,50 +606,100 @@ class Storage:
             chunk_count = row["chunk_count"]
 
             chunk_rows = self.db.execute(
-                "SELECT seq, bytes FROM chunks WHERE upload_id=? ORDER BY seq", (uid,)
+                "SELECT seq, bytes, sha256 FROM chunks WHERE upload_id=? ORDER BY seq",
+                (uid,),
             ).fetchall()
-            have = {r["seq"]: r["bytes"] for r in chunk_rows}
-            missing = [s for s in range(chunk_count) if s not in have]
-            if missing:
-                raise ApiError(
-                    409,
-                    "chunks_missing",
-                    f"还有 {len(missing)} 个分段未到齐，无法核验",
-                    payload={"missing_seqs": missing[:50], "missing_count": len(missing)},
-                )
+            have = {r["seq"]: r for r in chunk_rows}
+            ledger_missing = [s for s in range(chunk_count) if s not in have]
 
+            # 单遍顺序扫描每个分段：账本缺段、磁盘丢文件、内容与接收时摘要不符，
+            # 一次性全部列齐（而不是遇到第一个就中断）。同时流式拼装并累计整件摘要。
             udir = self.upload_dir(uid)
             udir.mkdir(parents=True, exist_ok=True)
             assembled = self.assembled_path(uid)
+            missing_seqs: list[int] = list(ledger_missing)
+            corrupt_seqs: list[int] = []
+            length_bad_seqs: list[int] = []
             digest = hashlib.sha256()
-            total = 0
+            scanned_bytes = 0
             try:
                 with open(assembled, "wb") as out:
+                    missing_set = set(ledger_missing)
                     for seq in range(chunk_count):
+                        if seq in missing_set:
+                            continue
+                        crow = have[seq]
                         part = self.part_path(uid, seq)
                         if not part.exists():
-                            raise ApiError(
-                                409,
-                                "part_file_missing",
-                                f"第 {seq} 段数据文件丢失",
-                                payload={"missing_seqs": [seq]},
-                            )
+                            # 账本显示已收，但暂存文件后来丢了
+                            missing_seqs.append(seq)
+                            continue
+                        part_digest = hashlib.sha256()
+                        part_len = 0
                         with open(part, "rb") as src:
                             while True:
                                 # 分块读取，避免大转储整体入内存
                                 block = src.read(1 << 20)
                                 if not block:
                                     break
+                                part_digest.update(block)
                                 digest.update(block)
                                 out.write(block)
-                                total += len(block)
-            except ApiError:
-                raise
+                                part_len += len(block)
+                                scanned_bytes += len(block)
+                        if part_len != crow["bytes"]:
+                            length_bad_seqs.append(seq)
+                        elif (
+                            crow["sha256"] is not None
+                            and part_digest.hexdigest() != crow["sha256"]
+                        ):
+                            # 长度与接收时相同，但字节已被改坏
+                            corrupt_seqs.append(seq)
             except OSError as exc:
+                assembled.unlink(missing_ok=True)
                 raise ApiError(500, "assemble_failed", f"拼装分段失败: {exc}") from exc
 
+            reupload_seqs = sorted(set(missing_seqs) | set(corrupt_seqs) | set(length_bad_seqs))
+            if reupload_seqs:
+                assembled.unlink(missing_ok=True)
+                reclaimed = self._reset_bad_chunks_locked(
+                    uid, reupload_seqs,
+                    missing=tuple(sorted(set(missing_seqs))),
+                    corrupt=tuple(sorted(set(corrupt_seqs))),
+                    length_bad=tuple(sorted(set(length_bad_seqs))),
+                )
+                logger.warning(
+                    "核验发现需补传分段 upload=%s 段号=%s 扫描字节=%d 释放预留=%d",
+                    uid, reupload_seqs, scanned_bytes, reclaimed,
+                )
+                raise ApiError(
+                    409,
+                    "chunks_need_reupload",
+                    (
+                        f"核验发现 {len(reupload_seqs)} 个分段缺失或与接收时内容不符，"
+                        "已改回待补传；完好分段保留并继续占额度，请用原会话只补这些段"
+                    ),
+                    payload={
+                        "reupload_seqs": reupload_seqs,
+                        "reupload_count": len(reupload_seqs),
+                        "missing_seqs": sorted(set(missing_seqs)),
+                        "corrupt_seqs": sorted(set(corrupt_seqs)),
+                        "length_mismatch_seqs": sorted(set(length_bad_seqs)),
+                        "scanned_bytes": scanned_bytes,
+                        "released_reserved_bytes": reclaimed,
+                        "quota": self._quota_locked(),
+                    },
+                )
+
+            total = scanned_bytes
             actual_sha = digest.hexdigest()
+            logger.info(
+                "核验读盘完成 upload=%s 读取字节=%d 声明=%d 摘要匹配=%s",
+                uid, total, size, actual_sha == expected_sha,
+            )
             if total != size or actual_sha != expected_sha:
+                # 各分段仍是接收时的字节，但整件长度/摘要与声明不符：
+                # 按失败处理并回收整份暂存（无法定位到具体段，补传无意义）
                 self._mark_failed_locked(
                     uid,
                     f"核验未通过：size expected {size} got {total}; "
@@ -626,6 +716,7 @@ class Storage:
                             "actual_size": total,
                             "expected_sha256": expected_sha,
                             "actual_sha256": actual_sha,
+                            "scanned_bytes": scanned_bytes,
                         },
                         "quota": self._quota_locked(),
                     },
@@ -710,8 +801,63 @@ class Storage:
                 "idempotent": False,
                 "canonical_dump_id": canonical_id,
                 "dump": self._dump_dict(dump_row) if dump_row else None,
+                "scanned_bytes": scanned_bytes,
                 "quota": self.quota(),
             }
+
+    def _reset_bad_chunks_locked(
+        self,
+        uid: str,
+        bad_seqs: list[int],
+        *,
+        missing: tuple[int, ...],
+        corrupt: tuple[int, ...],
+        length_bad: tuple[int, ...],
+    ) -> int:
+        """把核验发现的问题段改回待补传：删除其分段文件与账本行，归还对应预留。
+
+        完好段原样保留（文件与账本都不动，继续占额度）。返回本次释放的字节数。
+        """
+        if not bad_seqs:
+            return 0
+        placeholders = ",".join("?" for _ in bad_seqs)
+        now = time.time()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute(
+                f"SELECT COALESCE(SUM(bytes), 0) AS reclaimed FROM chunks "
+                f"WHERE upload_id=? AND seq IN ({placeholders})",
+                (uid, *bad_seqs),
+            ).fetchone()
+            reclaimed = int(row["reclaimed"])
+            self.db.execute(
+                f"DELETE FROM chunks WHERE upload_id=? AND seq IN ({placeholders})",
+                (uid, *bad_seqs),
+            )
+            self.db.execute(
+                """
+                UPDATE uploads
+                   SET received_bytes = MAX(0, received_bytes - ?),
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (reclaimed, now, uid),
+            )
+            self.db.execute("COMMIT")
+        except Exception:
+            try:
+                self.db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        # 账本处理完再删文件：磁盘残留会被下次核验再次识别为缺失，安全
+        for seq in bad_seqs:
+            self.part_path(uid, seq).unlink(missing_ok=True)
+        logger.info(
+            "问题段已改回待补传 upload=%s missing=%s corrupt=%s length_bad=%s 释放=%dB",
+            uid, list(missing), list(corrupt), list(length_bad), reclaimed,
+        )
+        return reclaimed
 
     def _mark_failed_locked(self, uid: str, error: str) -> None:
         now = time.time()
